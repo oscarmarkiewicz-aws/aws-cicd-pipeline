@@ -3,12 +3,15 @@ name: CI
 on:
   pull_request:
     branches: [main]
+  # Checks only (no plan) on main, so the status badge reflects the default branch
+  push:
+    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -79,6 +82,7 @@ jobs:
   plan:
     name: Terraform plan (infra/app)
     needs: [app-test, terraform-checks, iac-scan]
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
