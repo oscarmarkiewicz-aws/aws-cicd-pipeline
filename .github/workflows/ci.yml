@@ -1,0 +1,170 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  TF_VERSION: "1.17.3"
+  TF_IN_AUTOMATION: "true"
+  NODE_VERSION: "26"
+
+jobs:
+  app-test:
+    name: App tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - run: npm ci
+      - run: npm test
+
+  terraform-checks:
+    name: Terraform fmt and validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff infra
+
+      - name: terraform validate (infra/oidc)
+        working-directory: infra/oidc
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+
+      - name: terraform validate (infra/app)
+        working-directory: infra/app
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+
+  iac-scan:
+    name: IaC scan (Trivy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # trivy-action has no major tag, so it is pinned to the commit of v0.36.0
+      - name: Trivy config scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: config
+          scan-ref: .
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+
+  plan:
+    name: Terraform plan (infra/app)
+    needs: [app-test, terraform-checks, iac-scan]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    defaults:
+      run:
+        working-directory: infra/app
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: gha-plan-${{ github.run_id }}
+          mask-aws-account-id: true
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform init
+        run: terraform init -input=false -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}"
+
+      - name: terraform plan
+        id: plan
+        env:
+          TF_VAR_state_bucket: ${{ secrets.TF_STATE_BUCKET }}
+        run: |
+          set -o pipefail
+          terraform plan -input=false -no-color -lock-timeout=120s -out=tfplan | tee plan.log
+          terraform show -no-color tfplan > plan.txt
+
+      # The comment is public once the repo is public: replace the account ID before posting
+      - name: Mask account ID in plan output
+        if: always() && steps.plan.outcome != 'skipped'
+        run: |
+          account_id="$(aws sts get-caller-identity --query Account --output text)"
+          if [ -z "$account_id" ]; then
+            echo "Could not read the account ID, removing plan files"; rm -f plan.txt plan.log; exit 0
+          fi
+          for f in plan.txt plan.log; do
+            if [ -f "$f" ]; then sed -i "s/${account_id}/<account-id>/g" "$f"; fi
+          done
+
+      - name: Post plan as PR comment
+        if: always() && steps.plan.outcome != 'skipped'
+        uses: actions/github-script@v9
+        env:
+          PLAN_OUTCOME: ${{ steps.plan.outcome }}
+        with:
+          script: |
+            const fs = require("fs");
+            const marker = "<!-- terraform-plan:infra/app -->";
+            const file = fs.existsSync("infra/app/plan.txt") ? "infra/app/plan.txt" : "infra/app/plan.log";
+            let plan = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "No plan output.";
+            const summary = (plan.match(/^(Plan:.*|No changes\..*)$/m) || ["See the workflow log."])[0];
+            const limit = 60000;
+            if (plan.length > limit) plan = plan.slice(0, limit) + "\n... (truncated, full plan in the workflow log)";
+
+            const body = [
+              marker,
+              `### Terraform plan: \`infra/app\` (${process.env.PLAN_OUTCOME})`,
+              "",
+              `**${summary}**`,
+              "",
+              `Commit: \`${context.payload.pull_request.head.sha.slice(0, 7)}\` | [Workflow run](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`,
+              "",
+              "<details><summary>Show plan</summary>",
+              "",
+              "```hcl",
+              plan.trim(),
+              "```",
+              "",
+              "</details>",
+            ].join("\n");
+
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+            const existing = comments.find((c) => c.user.type === "Bot" && c.body.includes(marker));
+
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            }

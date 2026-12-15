@@ -1,0 +1,190 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "app/**"
+      - "infra/app/**"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Shared with destroy.yml: two applies or an apply and a destroy never run at the same time
+concurrency:
+  group: aws-cicd-pipeline-dev
+  cancel-in-progress: false
+
+env:
+  TF_VERSION: "1.17.3"
+  TF_IN_AUTOMATION: "true"
+  NODE_VERSION: "26"
+
+jobs:
+  test:
+    name: App tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - run: npm ci
+      - run: npm test
+
+  terraform:
+    name: Terraform apply (infra/app)
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: infra/app
+    outputs:
+      alb_dns_name: ${{ steps.out.outputs.alb_dns_name }}
+      ecr_repository_name: ${{ steps.out.outputs.ecr_repository_name }}
+      cluster_name: ${{ steps.out.outputs.cluster_name }}
+      service_name: ${{ steps.out.outputs.service_name }}
+      task_family: ${{ steps.out.outputs.task_family }}
+      container_name: ${{ steps.out.outputs.container_name }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: gha-apply-${{ github.run_id }}
+          mask-aws-account-id: true
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform init
+        run: terraform init -input=false -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}"
+
+      - name: terraform plan
+        env:
+          TF_VAR_state_bucket: ${{ secrets.TF_STATE_BUCKET }}
+        run: terraform plan -input=false -lock-timeout=120s -out=tfplan
+
+      - name: terraform apply
+        run: terraform apply -input=false -lock-timeout=120s tfplan
+
+      - name: Read outputs
+        id: out
+        run: |
+          for name in alb_dns_name ecr_repository_name cluster_name service_name task_family container_name; do
+            echo "${name}=$(terraform output -raw "$name")" >> "$GITHUB_OUTPUT"
+          done
+
+  build:
+    name: Build and push image
+    needs: terraform
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: gha-build-${{ github.run_id }}
+          mask-aws-account-id: true
+
+      - name: Log in to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: docker/setup-buildx-action@v4
+
+      # Image tag = git SHA; the repository is immutable, so a tag is never overwritten
+      - name: Build and push
+        uses: docker/build-push-action@v7
+        with:
+          context: app
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ${{ steps.ecr.outputs.registry }}/${{ needs.terraform.outputs.ecr_repository_name }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: Deploy to ECS
+    needs: [terraform, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: gha-deploy-${{ github.run_id }}
+          mask-aws-account-id: true
+
+      - name: Log in to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # Takes the latest revision of the family and puts in the new image and version
+      - name: Render task definition
+        id: render
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition-family: ${{ needs.terraform.outputs.task_family }}
+          container-name: ${{ needs.terraform.outputs.container_name }}
+          image: ${{ steps.ecr.outputs.registry }}/${{ needs.terraform.outputs.ecr_repository_name }}:${{ github.sha }}
+          environment-variables: |
+            APP_VERSION=${{ github.sha }}
+
+      - name: Deploy task definition
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render.outputs.task-definition }}
+          cluster: ${{ needs.terraform.outputs.cluster_name }}
+          service: ${{ needs.terraform.outputs.service_name }}
+          desired-count: 1
+          wait-for-service-stability: true
+          wait-for-minutes: 15
+          wait-max-delay-seconds: 15
+
+  smoke-test:
+    name: Smoke test
+    needs: [terraform, deploy]
+    runs-on: ubuntu-latest
+    env:
+      BASE_URL: http://${{ needs.terraform.outputs.alb_dns_name }}
+    steps:
+      - name: GET /health
+        run: curl --fail --silent --show-error --retry 10 --retry-delay 6 --retry-all-errors "$BASE_URL/health"
+
+      - name: GET / returns the deployed version
+        run: |
+          body="$(curl --fail --silent --show-error --retry 10 --retry-delay 6 --retry-all-errors "$BASE_URL/")"
+          echo "$body" | jq .
+          version="$(echo "$body" | jq -r .version)"
+          if [ "$version" != "$GITHUB_SHA" ]; then
+            echo "Expected version $GITHUB_SHA, got $version"
+            exit 1
+          fi
+          echo "### Deployed version \`${version:0:7}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "$body" | jq -r '"Message: \(.message)"' >> "$GITHUB_STEP_SUMMARY"
