@@ -28,7 +28,7 @@ test("GET / returns app name, version and message", async () => {
   assert.deepEqual(await res.json(), {
     app: "aws-cicd-pipeline",
     version: "abc1234",
-    message: "Hello from ECS Fargate, deployed by GitHub Actions",
+    message: "Hello from ECS Fargate, shipped on merge to main with GitHub Actions and OIDC",
   });
 });
 
