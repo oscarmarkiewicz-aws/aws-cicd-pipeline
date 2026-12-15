@@ -21,18 +21,12 @@ env:
   TF_IN_AUTOMATION: "true"
 
 jobs:
-  destroy:
-    name: Terraform destroy (infra/app)
+  confirm:
+    name: Check confirmation
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-    defaults:
-      run:
-        working-directory: infra/app
     steps:
-      - name: Check confirmation
+      - name: Confirmation input must be "destroy"
         env:
           CONFIRM: ${{ inputs.confirm }}
         run: |
@@ -41,6 +35,17 @@ jobs:
             exit 1
           fi
 
+  destroy:
+    name: Terraform destroy (infra/app)
+    needs: confirm
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: infra/app
+    steps:
       - uses: actions/checkout@v7
 
       - uses: aws-actions/configure-aws-credentials@v6
