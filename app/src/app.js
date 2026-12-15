@@ -1,7 +1,7 @@
 const http = require("node:http");
 
 const APP_NAME = "aws-cicd-pipeline";
-const MESSAGE = "Hello from ECS Fargate, deployed by GitHub Actions";
+const MESSAGE = "Hello from ECS Fargate, shipped on merge to main with GitHub Actions and OIDC";
 
 // APP_VERSION is the git SHA, set in the task definition by the deploy workflow
 function routes(version) {
