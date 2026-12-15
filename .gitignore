@@ -1,0 +1,17 @@
+# Obsidian
+.obsidian/
+
+# Terraform local files
+.terraform/
+*.tfstate
+*.tfstate.*
+tfplan
+plan.txt
+plan.log
+crash.log
+
+# Node.js
+node_modules/
+
+# Build artifacts
+*.zip
